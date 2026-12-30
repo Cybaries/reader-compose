@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -32,23 +33,30 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
+private data class Reading(val manga: String, val chapters: List<Chapter>, val index: Int)
+
+// "last:<series>" holds the last chapter opened; "<chapter>" holds the page reached.
+private fun progress(context: Context) = context.getSharedPreferences("progress", Context.MODE_PRIVATE)
+
 @Composable
 fun App() {
     val context = LocalContext.current
     val colors = if (Build.VERSION.SDK_INT >= 31) dynamicDarkColorScheme(context) else darkColorScheme()
     var series by remember { mutableStateOf<Manga?>(null) }
-    var chapter by remember { mutableStateOf<Chapter?>(null) }
+    var reading by remember { mutableStateOf<Reading?>(null) }
     MaterialTheme(colorScheme = colors) {
         // Screens stack, so lists keep their scroll position when you go back.
         Box {
             Home { series = it }
             series?.let { manga ->
                 BackHandler { series = null }
-                key(manga.id) { Series(manga, { series = null }) { chapter = it } }
+                key(manga.id) {
+                    Series(manga, reading != null, { series = null }) { list, i -> reading = Reading(manga.id, list, i) }
+                }
             }
-            chapter?.let { open ->
-                BackHandler { chapter = null }
-                key(open.id) { Reader(open) }
+            reading?.let { open ->
+                BackHandler { reading = null }
+                key(open.chapters[open.index].id) { Reader(open) { reading = open.copy(index = it) } }
             }
         }
     }
@@ -145,10 +153,13 @@ private fun Grid(list: List<Manga>, open: (Manga) -> Unit) {
 }
 
 @Composable
-private fun Series(manga: Manga, back: () -> Unit, read: (Chapter) -> Unit) {
+private fun Series(manga: Manga, isReading: Boolean, back: () -> Unit, read: (List<Chapter>, Int) -> Unit) {
     val context = LocalContext.current
     var followed by remember { mutableStateOf(follows(context).contains(manga.id)) }
     var expanded by remember { mutableStateOf(false) }
+    // Read again each time the reader opens or closes.
+    val seen = remember(isReading) { progress(context).all.keys.toSet() }
+    val last = remember(isReading) { progress(context).getString("last:" + manga.id, null) }
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.systemBarsPadding()) {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
@@ -175,11 +186,20 @@ private fun Series(manga: Manga, back: () -> Unit, read: (Chapter) -> Unit) {
                             }) { Text(if (followed) "In library" else "Add to library") }
                             Text(manga.about, Modifier.clickable { expanded = !expanded },
                                 maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
+                            if (chapters.isNotEmpty()) {
+                                val resume = chapters.indexOfFirst { it.id == last }
+                                Button({ read(chapters, if (resume < 0) chapters.lastIndex else resume) },
+                                    Modifier.fillMaxWidth()) {
+                                    Text(if (resume < 0) "Start reading" else "Continue " + chapters[resume].name)
+                                }
+                            }
                             Text("${chapters.size} chapters", style = MaterialTheme.typography.titleMedium)
                         }
                     }
                     items(chapters, key = { it.id }) {
-                        ListItem({ Text(it.name) }, Modifier.clickable { read(it) },
+                        ListItem({
+                            Text(it.name, color = if (it.id in seen) Color.Gray else Color.Unspecified)
+                        }, Modifier.clickable { read(chapters, chapters.indexOf(it)) },
                             supportingContent = { Text(it.detail) })
                     }
                 }
@@ -189,11 +209,25 @@ private fun Series(manga: Manga, back: () -> Unit, read: (Chapter) -> Unit) {
 }
 
 @Composable
-private fun Reader(chapter: Chapter) {
+private fun Reader(reading: Reading, open: (Int) -> Unit) {
+    val chapter = reading.chapters[reading.index]
+    val progress = progress(LocalContext.current)
+    val list = rememberLazyListState(progress.getInt(chapter.id, 0))
+    LaunchedEffect(Unit) { progress.edit().putString("last:" + reading.manga, chapter.id).apply() }
     Surface(Modifier.fillMaxSize(), color = Color.Black) {
         Load(chapter.id, { Api.pages(chapter.id) }) { pages ->
-            LazyColumn(Modifier.fillMaxSize()) {
+            LaunchedEffect(list) {
+                snapshotFlow { list.firstVisibleItemIndex }
+                    .collect { progress.edit().putInt(chapter.id, it).apply() }
+            }
+            LazyColumn(Modifier.fillMaxSize(), list) {
                 items(pages) { Page(it) }
+                // The list is newest first, so the next chapter is one index lower.
+                if (reading.index > 0) item {
+                    Button({ open(reading.index - 1) }, Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text("Next chapter")
+                    }
+                }
             }
         }
     }
